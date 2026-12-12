@@ -2,6 +2,7 @@
 
 import json
 import math
+from pathlib import Path
 import time
 
 import cv2
@@ -22,6 +23,7 @@ from .tasks import TaskManager
 class BridgeNode(Node):
     def __init__(self, **kwargs):
         super().__init__("lekiwi_bridge", **kwargs)
+        project_root = Path(self.declare_parameter("project_root", "/home/xiao/Lekiwi").value).expanduser()
         defaults = dict(
             host="127.0.0.1",
             command_port=5555,
@@ -36,11 +38,11 @@ class BridgeNode(Node):
             max_linear=0.3,
             max_angular_deg=90.0,
             expected_cameras=["front", "wrist"],
-            task_config="/home/xiao/Lekiwi/ros2_ws/config/runtime.json",
+            task_config=str(project_root / "ros2_ws/config/runtime.json"),
             allow_tasks=False,
             task_python="/home/xiao/miniconda3/envs/lerobot/bin/python",
-            task_runner="/home/xiao/Lekiwi/ros2_ws/runtime/task_runner.py",
-            task_log_dir="/home/xiao/Lekiwi/logs/tasks",
+            task_runner=str(project_root / "ros2_ws/runtime/task_runner.py"),
+            task_log_dir=str(project_root / "logs/tasks"),
         )
         values = {k: self.declare_parameter(k, v).value for k, v in defaults.items()}
         self.controller = Controller(

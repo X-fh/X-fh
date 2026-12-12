@@ -5,6 +5,8 @@ import inspect
 import json
 from pathlib import Path
 
+from lekiwi_runtime_config import make_camera_configs
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -13,29 +15,11 @@ def main():
     cfg = json.loads(Path(args.config).read_text())
     if not Path(cfg["robot_port"]).exists():
         raise SystemExit("Configure the actual robot_port in runtime.json; no device was opened.")
-    from lerobot.cameras import Cv2Rotation
-    from lerobot.cameras.opencv import OpenCVCameraConfig
     from lerobot.robots.lekiwi import LeKiwi, LeKiwiConfig
     from lerobot.robots.lekiwi.config_lekiwi import LeKiwiHostConfig
     from lerobot.robots.lekiwi.lekiwi_host import LeKiwiServerConfig, main as run_host
 
-    rotations = {
-        0: Cv2Rotation.NO_ROTATION,
-        90: Cv2Rotation.ROTATE_90,
-        180: Cv2Rotation.ROTATE_180,
-        270: Cv2Rotation.ROTATE_270,
-    }
-    cameras = {
-        name: OpenCVCameraConfig(
-            index_or_path=cfg[name + "_camera"],
-            fps=cfg["fps"],
-            width=640 if name == "front" else 480,
-            height=480 if name == "front" else 640,
-            fourcc="MJPG",
-            rotation=rotations[cfg[name + "_rotation"]],
-        )
-        for name in ("front", "wrist")
-    }
+    cameras = make_camera_configs(cfg)
     robot_config = LeKiwiConfig(
         port=cfg["robot_port"],
         id=cfg["robot_id"],

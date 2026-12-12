@@ -1,50 +1,53 @@
 #!/usr/bin/env bash
-# LeKiwi 项目一键提交并推送到 GitHub 仓库
-# 仓库：https://github.com/X-fh/X-fh.git
-# 用法：
-#   bash push_github.sh              # 自动生成提交说明（当前日期时间）
-#   bash push_github.sh "提交说明"   # 自定义提交说明
-
+# Commit this repository's unstaged changes, synchronize, then push normally.
+# Usage: bash push_github.sh ["commit message" [current-branch]]
 set -euo pipefail
 
-REPO_DIR="$HOME/Projects/lekiwi-ros2-humble"
-REMOTE="origin"
-BRANCH="main"
-
+fail() { echo "Error: $*" >&2; exit 1; }
+if [[ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_COMMON_DIR:-}" ]]; then
+    fail "Unset Git repository/index environment overrides before publishing this repository."
+fi
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR"
+[[ "$(git rev-parse --show-toplevel)" == "$REPO_DIR" ]] || fail "Script must be at its repository root."
 
-# 提交说明：优先用命令行参数，否则用当前日期时间
-if [ -n "${1:-}" ]; then
-    MSG="$1"
-else
-    MSG="更新 $(date '+%Y-%m-%d %H:%M:%S')"
-fi
+# Check every fetch and push destination before changing the index or contacting a remote.
+check_urls() {
+    local urls url normalized
+    urls="$(git remote get-url "$@" origin)" || fail "Missing origin remote."
+    [[ -n "$urls" ]] || fail "Missing origin URL."
+    while IFS= read -r url; do
+        normalized="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
+        case "$normalized" in
+            https://github.com/xiao-wcheng/x-fh|https://github.com/xiao-wcheng/x-fh.git|\
+            git@github.com:xiao-wcheng/x-fh|git@github.com:xiao-wcheng/x-fh.git|\
+            ssh://git@github.com/xiao-wcheng/x-fh|ssh://git@github.com/xiao-wcheng/x-fh.git) ;;
+            *) fail "origin must point only to Xiao-Wcheng/X-fh on GitHub; found: $url" ;;
+        esac
+    done <<< "$urls"
+}
+check_urls --all
+check_urls --push --all
 
-echo "==> 检查远程仓库配置..."
-if ! git remote get-url "$REMOTE" >/dev/null 2>&1; then
-    echo "错误：未找到远程仓库 $REMOTE，请先配置。"
-    exit 1
-fi
-git remote -v
+CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD)" || fail "Detached HEAD; check out the intended branch first."
+BRANCH="${2:-$CURRENT_BRANCH}"
+[[ "$BRANCH" == "$CURRENT_BRANCH" ]] || fail "Requested branch $BRANCH is not the current branch $CURRENT_BRANCH."
+[[ $# -le 2 ]] || fail 'Usage: bash push_github.sh ["commit message" [current-branch]]'
 
-echo "==> 拉取远程最新（防止冲突）..."
-git pull --rebase "$REMOTE" "$BRANCH" || true
+for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [[ ! -e "$(git rev-parse --git-path "$state")" ]] || fail "Git operation in progress ($state); resolve or abort it first."
+done
+[[ -z "$(git diff --name-only --diff-filter=U)" ]] || fail "Resolve unmerged files before publishing."
+git diff --cached --quiet || fail "Existing staged changes found; commit or unstage them explicitly first."
 
-echo "==> 添加所有变更..."
+MSG="${1:-更新 $(date '+%Y-%m-%d %H:%M:%S')}"
 git add -A
-
-# 没有变更时直接退出
-if git diff --cached --quiet; then
-    echo "==> 没有需要提交的变更，仓库已是最新。"
-    exit 0
+if ! git diff --cached --quiet; then
+    git commit -m "$MSG" || fail "Commit failed; inspect staged files before retrying."
 fi
-
-echo "==> 提交变更：$MSG"
-git commit -m "$MSG"
-
-echo "==> 推送到 $REMOTE/$BRANCH ..."
-git push -u "$REMOTE" "$BRANCH"
-
-echo ""
-echo "✅ 已成功推送到 https://github.com/X-fh/X-fh.git"
-git log --oneline -1
+# A clean tree is required by rebase. Never suppress synchronization errors.
+if ! git pull --rebase origin "$BRANCH"; then
+    fail "pull --rebase failed; inspect git status, resolve/abort the rebase, then retry. Nothing was pushed."
+fi
+git push -u origin "HEAD:refs/heads/$BRANCH" || fail "Push failed; inspect the remote and retry without force."
+echo "Pushed $BRANCH to https://github.com/Xiao-Wcheng/X-fh.git"

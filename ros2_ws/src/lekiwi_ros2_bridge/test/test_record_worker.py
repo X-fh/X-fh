@@ -65,6 +65,10 @@ def test_record_saves_pending_frames_and_finalizes_on_stop(tmp_path, monkeypatch
         "lerobot.teleoperators.so_leader": dict(SO101Leader=Device, SO101LeaderConfig=config),
         "lerobot.utils.constants": dict(ACTION="action", OBS_STR="observation"),
         "lerobot.utils.feature_utils": dict(hw_to_dataset_features=lambda *args: {}),
+        "lerobot.utils.keyboard_input": dict(init_keyboard_listener=lambda: (
+            None, dict(stop_recording=False, exit_early=False, rerecord_episode=False)
+        )),
+        "lekiwi_runtime_config": dict(make_camera_configs=lambda cfg: {}),
     }
     for full, attrs in stubs.items():
         parts = full.split(".")
