@@ -16,11 +16,14 @@ def test_record_saves_pending_frames_and_finalizes_on_stop(tmp_path, monkeypatch
 
     class Device:
         def __init__(self, *a, **kw):
+            self.config = a[0] if a else types.SimpleNamespace()
             self.is_connected = False
             self.is_calibrated = True
             self.calibration = {"calibrated": True}
-            self.action_features = {}
-            self.observation_features = {}
+            arm_keys = ["arm_" + joint + ".pos" for joint in
+                        ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+            self.action_features = dict.fromkeys(arm_keys + ["x.vel", "y.vel", "theta.vel"], float)
+            self.observation_features = self.action_features | {"front": (4, 4, 3), "wrist": (4, 4, 3)}
             self.name = "lekiwi_client"
 
         def connect(self, **kw):
@@ -34,6 +37,9 @@ def test_record_saves_pending_frames_and_finalizes_on_stop(tmp_path, monkeypatch
 
         @classmethod
         def create(cls, **kwargs):
+            assert kwargs["features"]["action"]["shape"] == (6,)
+            assert kwargs["features"]["observation.state"]["shape"] == (6,)
+            assert not any(name.endswith(".vel") for name in kwargs["features"]["action"]["names"])
             return cls()
 
         def has_pending_frames(self):
@@ -55,12 +61,18 @@ def test_record_saves_pending_frames_and_finalizes_on_stop(tmp_path, monkeypatch
             )
 
     config = lambda *a, **kw: types.SimpleNamespace(**kw)
+    validate_record_rates = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["validate_record_rates"]
+    arm_dataset_features = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["arm_dataset_features"]
     stubs = {
         "lerobot.configs.video": dict(RGBEncoderConfig=config),
         "lerobot.datasets": dict(LeRobotDataset=Dataset),
         "lerobot.processor": dict(make_default_processors=lambda: (None, None, None)),
         "lerobot.robots.lekiwi": dict(LeKiwiClient=Device, LeKiwiClientConfig=config),
-        "lerobot.scripts.lerobot_record": dict(record_loop=record_loop),
+        "lekiwi_recording": dict(arm_dataset_features=arm_dataset_features, record_loop=record_loop, validate_record_rates=validate_record_rates),
         "lerobot.teleoperators.keyboard": dict(KeyboardTeleop=Device, KeyboardTeleopConfig=config),
         "lerobot.teleoperators.so_leader": dict(SO101Leader=Device, SO101LeaderConfig=config),
         "lerobot.utils.constants": dict(ACTION="action", OBS_STR="observation"),

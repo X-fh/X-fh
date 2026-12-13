@@ -1,5 +1,15 @@
 # LeKiwi ROS2 Humble 封装
 
+[失联保持、启动反馈和推理停止修复](../docs/remaining-runtime-fixes-2026-12-12.md)
+
+[采集顺序与按键：先保存，再复位](../docs/record-save-reset-2026-12-12.md)
+
+[录制就绪、调速与配置选择修复](../docs/record-readiness-fixes-2026-12-12.md)
+
+[本轮六项审查修复](../docs/audit-fixes-2026-12-12.md)
+
+本版采集和 ACT 的 `observation.state`、`action` 均为 6 维机械臂/夹爪位置，另保存当前配置的相机图像。底盘由键盘独立控制，三轴速度不进入数据或模型输入输出。旧 9 维数据与模型不自动转换，新采集请选择新的 `dataset_root` 并训练 6 维模型。
+
 完整操作流程见 [仓库根 README](../README.md)。本项目保持 front+wrist 双摄，主控、采集、部署共用 runtime/lekiwi_runtime_config.py。脚本从自身位置推导项目根目录，本文 /home/xiao/Lekiwi 是原 Linux 安装示例；换目录时替换命令路径并核对 JSON 中的数据目录。
 
 位置：`/home/xiao/Lekiwi/ros2_ws`。原始源码保留在 `/home/xiao/Lekiwi/lerobot-lekiwi-act`，本工作空间新增 ROS2 接口、Python3.12 任务入口和启动脚本，不改 ACT 算法。
@@ -59,7 +69,7 @@ ros2 topic pub --rate 10 /cmd_vel geometry_msgs/msg/Twist \
 bash /home/xiao/Lekiwi/ros2_ws/scripts/start.sh real
 ```
 
-这条命令会连接真实硬件。主控运行时长默认一小时，指令看门狗保留官方 0.5 秒超时。夹爪保持原始 0～100 标定值；机械臂旋转关节统一使用角度配置，ROS2 侧转换为弧度。`max_relative_target_degrees` 默认 10 度，限制每次机械臂目标与当前位置的差值，不代替按实际安装设置关节范围。
+这条命令会连接真实硬件。主控运行时长默认一小时，host 看门狗上限默认 0.5 秒，本封装控制包的有效期最长 0.3 秒，以更早期限为准；到期停车并保持机械臂当前实测姿态。夹爪保持原始 0～100 标定值；机械臂旋转关节统一使用角度配置，ROS2 侧转换为弧度。`max_relative_target_degrees` 默认 180 度，限制每次机械臂目标与当前位置的差值，不代替按实际安装设置关节范围。
 
 ## ROS2 接口
 
@@ -85,7 +95,7 @@ bash /home/xiao/Lekiwi/ros2_ws/scripts/start.sh real
 ros2 service call /lekiwi/estop std_srvs/srv/SetBool '{data: true}'
 ```
 
-急停锁定后会拒绝控制指令并请求停止受管理任务。释放急停不会自动恢复运动。服务只在桥接层生效；主控进程失联时由官方看门狗停止底盘。没有发布虚构的 `/odom`、地图、TF 或相机内参；这份封装不包含导航或 MoveIt。
+急停锁定后会拒绝控制指令并请求停止受管理任务。释放急停不会自动恢复运动。服务只在桥接层生效；桥接控制指令失联而硬件 host 仍在运行时，看门狗会停车并撤销旧机械臂目标，使其保持新鲜实测姿态；目标写入/回读失败会报告并阻止继续运动。没有发布虚构的 `/odom`、地图、TF 或相机内参；这份封装不包含导航或 MoveIt。
 
 ## 采集与 ACT
 
@@ -96,9 +106,9 @@ ros2 service call /lekiwi/start_recording std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 ```
 
-采集按键为 N/右方向键结束当前阶段、R/左方向键丢弃重录（复位期间也可丢弃前一条）、Q/Esc 保存有效待保存数据后结束；底盘调速改为 +/-，避免与 R 冲突。R 后保留不录制的人工复位窗口，可 N 提前结束；有效非空保存条目才计入 episodes。
+每条按“录制 → 保存成功 → 人工复位 → 下一条”执行。N/右方向键结束录制并先保存，复位时按 N 提前结束间隔；R/左方向键只丢弃尚未保存的当前条，复位后重录，复位期间忽略 R；Q/Esc 保存有效当前片段后退出。底盘 +/- 调速，避免与 R 冲突；有效非空保存条目才计入 episodes。
 
-采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前已经采集的部分 episode。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
+采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前时序有效的部分 episode；漏采样造成时序无效的当前条会丢弃。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
 
 训练无需占用机器人或 ROS2：
 
@@ -120,7 +130,7 @@ ros2 service call /lekiwi/start_policy std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_policy std_srvs/srv/Trigger '{}'
 ```
 
-策略正常到时默认尝试机械臂/夹爪回到本次开始姿态，六位置回位消息补三项底盘零速度；正常九维运动不受影响。显式 stop_policy、切源、急停会收回控制权，不继续后台回位。模型部署前校验双摄名称和 CHW 尺寸。
+策略正常到时默认尝试机械臂/夹爪回到本次开始姿态，ACT 只预测 6 项机械臂目标，执行时与独立键盘底盘指令合成；回位期间底盘零速。显式 stop_policy、切源、急停会收回控制权，不继续后台回位。模型部署前校验双摄名称和 CHW 尺寸。
 
 任务服务返回“启动”表示子进程已创建；加载模型、设备连接和后续退出情况以 `/lekiwi/status` 及 `/home/xiao/Lekiwi/logs/tasks/` 的日志为准。不会同时启动采集和 ACT；待旧任务退出后再启动新任务。
 
@@ -131,4 +141,6 @@ bash /home/xiao/Lekiwi/ros2_ws/scripts/build.sh
 bash /home/xiao/Lekiwi/ros2_ws/scripts/test.sh
 ```
 
-测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。脚本分别用 ROS Python 3.10 与 LEKIWI_TASK_PYTHON 指向的 LeRobot Python 3.12+ 执行对应测试；两套环境均需 pytest。图像/状态时间戳是主控观测到达桥接节点的时间，官方协议不提供硬件采集时间；目前没有相机标定和传感器时间同步。
+测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。脚本分别用 ROS Python 3.10 与 LEKIWI_TASK_PYTHON 指向的 LeRobot Python 3.12+ 执行对应测试；两套环境均需 pytest。消息时效检查使用 host 记录的源头采样时间，ROS 消息时间戳使用节点的 ROS 时钟；目前没有相机标定和传感器硬件时间同步，也不提供相机硬件曝光时间。
+
+本次跨项目统一修复的行为、数据格式和配置兼容要求见 [统一修复说明](../docs/unified-repair-2026-12-12.md)。

@@ -11,10 +11,11 @@ import pytest
 
 @pytest.fixture
 def recording(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3] / "runtime"))
     worker = runpy.run_path(str(Path(__file__).parents[3] / "runtime/task_runner.py"))
     state = types.SimpleNamespace(
         worker=worker, handlers={}, lifecycle=[], devices=[], calls=[], saved=[], pending=[],
-        phases=[], listener_hook=None, connect_hook=None, save_error=None, clear_error=None,
+        phases=[], listener_hook=None, connect_hook=None, save_hook=None, save_error=None, clear_error=None,
         cameras={"front": object(), "wrist": object()},
     )
     monkeypatch.setattr(worker["signal"], "signal", lambda sig, fn: state.handlers.update({sig: fn}))
@@ -25,8 +26,10 @@ def recording(tmp_path, monkeypatch):
             self.is_connected = False
             self.is_calibrated = True
             self.calibration = {"calibrated": True}
-            self.action_features = {}
-            self.observation_features = {}
+            arm_keys = ["arm_" + joint + ".pos" for joint in
+                        ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+            self.action_features = dict.fromkeys(arm_keys + ["x.vel", "y.vel", "theta.vel"], float)
+            self.observation_features = self.action_features | {"front": (4, 4, 3), "wrist": (4, 4, 3)}
             self.name = "lekiwi_client"
             self.event_queue = Queue()
             state.devices.append(self)
@@ -56,6 +59,9 @@ def recording(tmp_path, monkeypatch):
     class Dataset:
         @classmethod
         def create(cls, **kwargs):
+            assert kwargs["features"]["action"]["shape"] == (6,)
+            assert kwargs["features"]["observation.state"]["shape"] == (6,)
+            assert not any(name.endswith(".vel") for name in kwargs["features"]["action"]["names"])
             state.dataset = cls()
             return state.dataset
 
@@ -66,6 +72,8 @@ def recording(tmp_path, monkeypatch):
             state.lifecycle.append("save")
             if state.save_error:
                 raise state.save_error
+            if state.save_hook:
+                state.save_hook()
             state.saved.append(state.pending.copy())
             state.pending.clear()
 
@@ -102,12 +110,18 @@ def recording(tmp_path, monkeypatch):
         kwargs["events"]["exit_early"] = False
 
     config = lambda **kw: types.SimpleNamespace(**kw)
+    validate_record_rates = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["validate_record_rates"]
+    arm_dataset_features = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["arm_dataset_features"]
     stubs = {
         "lerobot.configs.video": dict(RGBEncoderConfig=config),
         "lerobot.datasets": dict(LeRobotDataset=Dataset),
         "lerobot.processor": dict(make_default_processors=lambda: (None, None, None)),
         "lerobot.robots.lekiwi": dict(LeKiwiClient=Device, LeKiwiClientConfig=config),
-        "lerobot.scripts.lerobot_record": dict(record_loop=record_loop),
+        "lekiwi_recording": dict(arm_dataset_features=arm_dataset_features, record_loop=record_loop, validate_record_rates=validate_record_rates),
         "lerobot.teleoperators.keyboard": dict(KeyboardTeleop=Keyboard, KeyboardTeleopConfig=config),
         "lerobot.teleoperators.so_leader": dict(SO101Leader=Device, SO101LeaderConfig=config),
         "lerobot.utils.constants": dict(ACTION="action", OBS_STR="observation"),
@@ -143,19 +157,68 @@ def capture(state, label, **events):
     return phase
 
 
-def test_r_during_reset_discards_pending_episode_and_retries(recording):
+@pytest.mark.parametrize("end_early", [False, True])
+def test_save_commits_before_reset_motion(recording, end_early):
+    s = recording
+    s.cfg["episodes"] = 2
+
+    def reset(kwargs):
+        assert s.saved == [["first"]]
+        assert not s.pending
+        assert kwargs["control_time_s"] == 2.0
+        assert kwargs["reset_phase"]
+
+    s.phases = [capture(s, "first", exit_early=end_early), reset, capture(s, "second")]
+    s.run()
+    assert s.saved == [["first"], ["second"]]
+    assert s.calls == ["record", "reset", "record"]
+
+
+def test_r_at_reset_boundary_cannot_discard_or_poison_a_take(recording):
     s = recording
     s.cfg["episodes"] = 2
     s.phases = [
-        capture(s, "rejected"), lambda kw: kw["events"].update(rerecord_episode=True),
-        capture(s, "accepted-1"), lambda kw: None, capture(s, "accepted-2"),
+        capture(s, "first"),
+        lambda kw: kw["events"].update(rerecord_episode=True, exit_early=True),
+        capture(s, "second"),
     ]
     s.run()
-    assert s.saved == [["accepted-1"], ["accepted-2"]]
-    assert s.lifecycle.count("discard") == 1
-    assert s.lifecycle.count("finalize") == 1
-    assert all(not device.is_connected for device in s.devices)
-    assert s.lifecycle.count("listener_stop") == 1
+    assert s.saved == [["first"], ["second"]]
+    assert s.calls == ["record", "reset", "record"]
+    assert "discard" not in s.lifecycle
+
+
+@pytest.mark.parametrize("key", ["n", "r", "q", "signal"])
+def test_key_during_save_leaves_committed_data_and_no_stale_next_action(recording, key):
+    s = recording
+    s.cfg["episodes"] = 2
+
+    def during_first_save():
+        if s.saved:
+            return
+        if key == "signal":
+            s.handlers[s.worker["signal"].SIGTERM](None, None)
+        else:
+            s.events.update(
+                exit_early=True, stop_recording=key == "q", rerecord_episode=key == "r",
+                next_requested=key == "n",
+            )
+
+    def reset_after_save(kwargs):
+        assert not kwargs["events"].get("next_requested", False)
+
+    s.save_hook = during_first_save
+    s.phases = [capture(s, "first")]
+    if key in ("n", "r"):
+        s.phases.extend([reset_after_save, capture(s, "second")])
+    s.run()
+    if key in ("n", "r"):
+        assert s.saved == [["first"], ["second"]]
+        assert s.calls == ["record", "reset", "record"]
+    else:
+        assert s.saved == [["first"]]
+        assert s.calls == ["record"]
+    assert "discard" not in s.lifecycle
 
 
 def test_r_during_record_discards_and_does_not_consume_episode_count(recording):
@@ -168,12 +231,14 @@ def test_r_during_record_discards_and_does_not_consume_episode_count(recording):
 
 def test_empty_episode_does_not_consume_requested_episode_count(recording):
     s = recording
-    s.phases = [lambda kw: None, capture(s, "accepted")]
+    s.cfg["episodes"] = 2
+    s.phases = [lambda kw: None, capture(s, "first"), lambda kw: None, capture(s, "second")]
     s.run()
-    assert s.saved == [["accepted"]]
+    assert s.saved == [["first"], ["second"]]
+    assert s.calls == ["record", "record", "reset", "record"]
 
 
-def test_quit_during_reset_saves_pending_and_stops(recording):
+def test_quit_during_reset_preserves_committed_episode_and_stops(recording):
     s = recording
     s.cfg["episodes"] = 2
     s.phases = [capture(s, "accepted"), lambda kw: kw["events"].update(stop_recording=True, exit_early=True)]
@@ -213,11 +278,13 @@ def test_recording_error_salvages_valid_pending_and_finalizes(recording):
 
 def test_failed_save_is_not_retried_on_error(recording):
     s = recording
-    s.phases = [capture(s, "valid frame")]
+    s.cfg["episodes"] = 2
+    s.phases = [capture(s, "valid frame"), lambda kw: None]
     s.save_error = RuntimeError("encoder failed")
     with pytest.raises(RuntimeError, match="encoder failed"):
         s.run()
     assert s.lifecycle.count("save") == 1
+    assert s.calls == ["record"]
     assert s.lifecycle.count("finalize") == 1
     assert s.lifecycle.count("listener_stop") == 1
 
@@ -259,6 +326,22 @@ def test_esc_release_keeps_base_keyboard_connected_until_graceful_cleanup(record
     s.phases = [press_esc]
     s.run()
     assert s.saved == [["valid frame"]]
+
+
+def test_reset_error_leaves_one_already_committed_take(recording):
+    s = recording
+    s.cfg["episodes"] = 2
+
+    def fail(kwargs):
+        s.events.update(rerecord_episode=True, exit_early=True)
+        raise RuntimeError("reset failed")
+
+    s.phases = [capture(s, "first"), fail]
+    with pytest.raises(RuntimeError, match="reset failed"):
+        s.run()
+    assert s.saved == [["first"]]
+    assert s.lifecycle.count("save") == 1
+    assert "discard" not in s.lifecycle
 
 
 def test_reset_error_does_not_salvage_r_rejected_frames(recording):
@@ -318,3 +401,17 @@ def test_available_base_keyboard_keeps_forward_keys(recording):
     s.phases = [with_desktop]
     s.run()
     assert s.saved == [["frame"]]
+
+
+def test_invalid_timing_prefix_is_never_salvaged_after_loop_failure(recording):
+    s = recording
+    def invalid_take(kwargs):
+        s.pending.append("invalid frame")
+        kwargs["events"]["invalid_timing"] = True
+        raise RuntimeError("Recording cadence missed a sample")
+    s.phases = [invalid_take]
+    with pytest.raises(RuntimeError, match="cadence"):
+        s.run()
+    assert s.saved == []
+    assert "save" not in s.lifecycle
+    assert s.lifecycle.count("finalize") == 1

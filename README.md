@@ -1,5 +1,15 @@
 # X-fh：LeKiwi 双相机 ROS 2 Humble + ACT
 
+[失联保持、启动反馈和推理停止修复](docs/remaining-runtime-fixes-2026-12-12.md)
+
+[采集顺序与按键：先保存，再复位](docs/record-save-reset-2026-12-12.md)
+
+[录制就绪、调速与配置选择修复](docs/record-readiness-fixes-2026-12-12.md)
+
+[本轮六项审查修复](docs/audit-fixes-2026-12-12.md)
+
+[统一修复、遥操频率及 v3 数据/ACT 说明](docs/unified-repair-2026-12-12.md)
+
 本项目使用 SO101 主臂控制 LeKiwi 从臂与夹爪，键盘控制底盘，通过 **front + wrist 两台相机**采集演示数据，训练并部署 ACT 策略。
 
 当前双摄参数保持为：
@@ -127,7 +137,9 @@ ros2 topic echo /lekiwi/status --once
 | `episodes` | 2 | 本次会话最多保存的非空演示条数 |
 | `episode_time_s` | 30.0 | 单条最长秒数 |
 | `reset_time_s` | 10.0 | 条间人工复位秒数，不录数据 |
-| `fps` | 30 | 目标相机、控制和采集频率 |
+| `fps` | 30 | 相机和数据采样频率 |
+| `follow_hz` | 60 | 主臂读取和目标发送频率，须不低于 `fps` |
+| `control_hz` | 60 | host 串口控制频率 |
 | `task` | 占位文字，须修改 | 与实际演示一致的任务描述 |
 | `dataset_repo_id` | `local/lekiwi_demo` | 本地数据集逻辑名称 |
 | `dataset_root` | `/home/xiao/Lekiwi/data/lekiwi_demo` | 本地数据目录 |
@@ -150,8 +162,8 @@ ros2 service call /lekiwi/start_recording std_srvs/srv/Trigger '{}'
 | 小写 `a/d` | 向左 / 向右平移 |
 | 小写 `z/x` | 左旋 / 右旋 |
 | `+/-` | 提高 / 降低速度档位，避免 R 与重录冲突 |
-| `N` 或 `→` | 结束当前采集阶段进入复位；复位时再按可提前进入下一条 |
-| `R` 或 `←` | 丢弃当前条并重录；复位时也能丢弃刚录完的条目 |
+| `N` 或 `→` | 结束当前录制，先保存再复位；复位时再按可提前进入下一条 |
+| `R` 或 `←` | 丢弃尚未保存的当前条，复位后重录；复位时忽略 R，已保存条目保留 |
 | `Q` 或 `Esc` | 结束采集，保存未被丢弃的有效当前条并收尾 |
 
 三档平移速度为 0.1/0.2/0.3 m/s，旋转速度为 30/60/90°/s。N/R/Q 大小写均接受；底盘建议英文小写，关闭 Caps Lock。
@@ -169,6 +181,8 @@ ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 停止会收回采集控制权并发送零底盘速度，后台继续编码、保存和 finalize。等待 `Dataset finalized locally`，状态中 `task.pid=null` 后，再启动其他任务或训练。程序遇到一般录制异常时会尽量保存有效待保存帧并收尾，但存储或编码失败时不保证能挽救数据。
 
 默认数据保存在 `/home/xiao/Lekiwi/data/lekiwi_demo/`，含 `meta/`、`data/`、`videos/`。双摄图像形状分别为 front `(3,480,640)`、wrist `(3,640,480)`。
+
+`observation.state` 和 `action` 都是 6 维机械臂/夹爪位置；`x.vel`、`y.vel`、`theta.vel` 不写入数据。ACT 只预测机械臂，推理时底盘由键盘独立控制。旧 9 维数据和模型不自动转换，与本版 6 维部署入口不兼容；新采集请选择新 `dataset_root` 并重新训练。
 
 ## 5. ACT 训练与参数
 
@@ -255,7 +269,7 @@ ros2 service call /lekiwi/start_policy std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_policy std_srvs/srv/Trigger '{}'
 ```
 
-`policy_duration_s` 只控制运行循环时长，加载和回位另算。正常到时默认尝试让机械臂、夹爪回到本次部署开始时的姿态；六位置回位报文会补三项底盘零速度。普通九维动作保留其实际底盘速度。
+`policy_duration_s` 只控制运行循环时长，加载和回位另算。正常到时默认尝试让机械臂、夹爪回到本次部署开始时的姿态；回位期间底盘零速。ACT 只预测机械臂的 6 项目标，运行期间的底盘速度由键盘独立控制。
 
 这不是底盘位置回原点功能。显式停止、切换控制来源或急停会立即收回策略控制权，不继续后台回位。
 

@@ -8,7 +8,7 @@
   "front_rotation": 180,
   "wrist_rotation": 90,
   "host_duration_s": 3600,
-  "max_relative_target_degrees": 10.0,
+  "max_relative_target_degrees": 180.0,
   "fps": 30,
   "episodes": 2,
   "episode_time_s": 30.0,
@@ -18,5 +18,9 @@
   "dataset_root": "/home/xiao/Lekiwi/data/lekiwi_demo",
   "policy_path": "",
   "policy_device": "cuda",
-  "policy_duration_s": 60
+  "policy_duration_s": 60,
+  "control_hz": 60,
+  "follow_hz": 60,
+  "observation_hz": 30,
+  "observation_timeout_s": 0.5
 }

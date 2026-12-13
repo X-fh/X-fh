@@ -331,11 +331,12 @@ def test_test_script_separates_ros_and_worker_interpreters(shell_project):
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert [call["tool"] for call in calls] == ["python", "task-python"]
-    worker_tests = ["src/lekiwi_ros2_bridge/test/" + name for name in (
-        "test_record_worker.py", "test_record_controls.py", "test_runtime_cameras.py")]
-    assert calls[0]["args"] == ["-m", "pytest", "src/lekiwi_ros2_bridge/test", "-q",
-                                *("--ignore=" + path for path in worker_tests)]
-    assert calls[1]["args"] == ["-m", "pytest", *worker_tests, "-q"]
+    assert all(call["args"][:2] == ["-m", "pytest"] for call in calls)
+    for name in ("test_ros_integration.py", "test_launch_files.py", "test_transport.py"):
+        path = str(root / "ros2_ws/src/lekiwi_ros2_bridge/test" / name)
+        assert path in calls[0]["args"]
+        assert "--ignore=" + path in calls[1]["args"]
+    assert str(root / "ros2_ws/src/lekiwi_ros2_bridge/test") in calls[1]["args"]
     assert calls[1]["pythonpath"].split(os.pathsep) == [
         str(root / "lerobot-lekiwi-act/src"), str(root / "ros2_ws/src/lekiwi_ros2_bridge")]
     assert all(call["cwd"] == str(root / "ros2_ws") for call in calls)
