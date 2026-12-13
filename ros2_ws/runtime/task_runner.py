@@ -8,6 +8,7 @@ import signal
 
 
 def record(cfg, command_port, observation_port):
+    from lekiwi_runtime_config import make_camera_configs
     from lerobot.configs.video import RGBEncoderConfig
     from lerobot.datasets import LeRobotDataset
     from lerobot.processor import make_default_processors
@@ -17,89 +18,158 @@ def record(cfg, command_port, observation_port):
     from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
     from lerobot.utils.constants import ACTION, OBS_STR
     from lerobot.utils.feature_utils import hw_to_dataset_features
+    from lerobot.utils.keyboard_input import init_keyboard_listener
 
     root = Path(cfg["dataset_root"])
     if root.exists():
         raise ValueError("Dataset already exists; choose a new dataset_root before starting another session")
     if cfg["task"].startswith("请修改"):
         raise ValueError("Set a meaningful task description in config/runtime.json before recording")
-    robot = LeKiwiClient(
-        LeKiwiClientConfig(
-            remote_ip="127.0.0.1",
-            id=cfg["robot_id"],
-            port_zmq_cmd=command_port,
-            port_zmq_observations=observation_port,
-        )
-    )
-    leader = SO101Leader(SO101LeaderConfig(port=cfg["leader_port"], id=cfg["leader_id"], use_degrees=True))
-    if not leader.calibration:
-        raise ValueError("SO101 calibration is missing. Calibrate the leader interactively before recording.")
-    keyboard = KeyboardTeleop(KeyboardTeleopConfig())
+
+    class RecordingKeyboard(KeyboardTeleop):
+        def get_action(self):
+            # On headless/Wayland hosts vendor connect() may return without a
+            # usable base listener. Keep arm recording and zero base motion.
+            return super().get_action() if self.is_connected else {}
+
+        def _on_release(self, key):
+            # The recording listener owns Esc. The base listener must stay alive
+            # until record_loop has consumed the graceful-stop event.
+            self.event_queue.put((getattr(key, "char", key), False))
+
     events = dict(stop_recording=False, exit_early=False, rerecord_episode=False)
+    stop_requested = False
 
     def stop(*_):
+        nonlocal stop_requested
+        stop_requested = True
         events["stop_recording"] = True
         events["exit_early"] = True
 
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    processors = make_default_processors()
-    dataset = None
-    try:
-        with ExitStack() as stack:
-            for device in (robot, leader, keyboard):
-                stack.callback(lambda d=device: d.disconnect() if d.is_connected else None)
-                if device is leader:
-                    device.connect(calibrate=False)
-                    if not device.is_calibrated:
-                        raise ValueError(
-                            "Leader hardware calibration does not match; calibrate before recording."
-                        )
-                else:
-                    device.connect()
-            features = hw_to_dataset_features(robot.action_features, ACTION)
-            features.update(hw_to_dataset_features(robot.observation_features, OBS_STR))
-            dataset = LeRobotDataset.create(
-                repo_id=cfg["dataset_repo_id"],
-                root=root,
-                fps=cfg["fps"],
-                features=features,
-                robot_type=robot.name,
-                use_videos=True,
-                image_writer_threads=4,
-                video_backend="pyav",
-                rgb_encoder=RGBEncoderConfig(vcodec="h264"),
+    with ExitStack() as stack:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            signal.signal(sig, stop)
+            stack.callback(signal.signal, sig, previous)
+
+        robot = LeKiwiClient(
+            LeKiwiClientConfig(
+                remote_ip="127.0.0.1",
+                id=cfg["robot_id"],
+                port_zmq_cmd=command_port,
+                port_zmq_observations=observation_port,
+                cameras=make_camera_configs(cfg),
+                teleop_keys=dict(
+                    forward="w", backward="s", left="a", right="d",
+                    rotate_left="z", rotate_right="x", speed_up="+", speed_down="-", quit="q",
+                ),
             )
-            common = dict(
-                robot=robot,
-                events=events,
-                fps=cfg["fps"],
-                teleop=[leader, keyboard],
-                teleop_action_processor=processors[0],
-                robot_action_processor=processors[1],
-                robot_observation_processor=processors[2],
-                single_task=cfg["task"],
-                display_data=False,
-            )
-            print("Recording ready: leader + keyboard, local dataset:", root, flush=True)
-            for episode in range(cfg["episodes"]):
-                if events["stop_recording"]:
-                    break
-                record_loop(**common, dataset=dataset, control_time_s=cfg["episode_time_s"])
-                if dataset.has_pending_frames():
-                    dataset.save_episode()
-                if events["stop_recording"]:
-                    break
-                if episode + 1 < cfg["episodes"]:
-                    print("Reset scene; this interval is not recorded", flush=True)
-                    record_loop(**common, control_time_s=cfg["reset_time_s"])
-    finally:
-        if dataset is not None:
+        )
+        stack.callback(lambda: robot.disconnect() if robot.is_connected else None)
+        leader = SO101Leader(SO101LeaderConfig(port=cfg["leader_port"], id=cfg["leader_id"], use_degrees=True))
+        stack.callback(lambda: leader.disconnect() if leader.is_connected else None)
+        if not leader.calibration:
+            raise ValueError("SO101 calibration is missing. Calibrate the leader interactively before recording.")
+        keyboard = RecordingKeyboard(KeyboardTeleopConfig())
+        stack.callback(lambda: keyboard.disconnect() if keyboard.is_connected else None)
+        processors = make_default_processors()
+        for device in (robot, leader, keyboard):
+            if stop_requested:
+                break
+            if device is leader:
+                device.connect(calibrate=False)
+                if not device.is_calibrated:
+                    raise ValueError("Leader hardware calibration does not match; calibrate before recording.")
+            else:
+                device.connect()
+
+        listener, events = init_keyboard_listener()
+        if listener is not None:
+            stack.callback(listener.stop)
+        # init_keyboard_listener creates its own dict; a signal during connect
+        # or listener startup must survive switching to that shared key state.
+        if stop_requested:
+            stop()
+        if events["stop_recording"]:
+            return
+
+        features = hw_to_dataset_features(robot.action_features, ACTION)
+        features.update(hw_to_dataset_features(robot.observation_features, OBS_STR))
+        dataset = LeRobotDataset.create(
+            repo_id=cfg["dataset_repo_id"],
+            root=root,
+            fps=cfg["fps"],
+            features=features,
+            robot_type=robot.name,
+            use_videos=True,
+            image_writer_threads=4,
+            video_backend="pyav",
+            rgb_encoder=RGBEncoderConfig(vcodec="h264"),
+        )
+
+        def finalize():
             dataset.finalize()
             print("Dataset finalized locally:", root, flush=True)
 
+        stack.callback(finalize)
+        common = dict(
+            robot=robot,
+            events=events,
+            fps=cfg["fps"],
+            teleop=[leader, keyboard],
+            teleop_action_processor=processors[0],
+            robot_action_processor=processors[1],
+            robot_observation_processor=processors[2],
+            single_task=cfg["task"],
+            display_data=False,
+        )
+        print("Recording ready: N/right=next, R/left=discard, Q/Esc=save and quit; +/-=base speed", flush=True)
+        print("Local dataset:", root, flush=True)
+        saved_episodes = 0
+        save_in_progress = False
+        discard_in_progress = False
+        try:
+            while saved_episodes < cfg["episodes"] and not events["stop_recording"]:
+                print(f"Recording episode {saved_episodes + 1}/{cfg['episodes']} ({saved_episodes} saved)", flush=True)
+                record_loop(**common, dataset=dataset, control_time_s=cfg["episode_time_s"])
+                # Keep the pending episode until reset ends, so R in either
+                # phase can reject it. Even the final rejected take gets reset.
+                if not events["stop_recording"] and (
+                    saved_episodes + 1 < cfg["episodes"] or events["rerecord_episode"]
+                ):
+                    print("Reset scene; this interval is not recorded", flush=True)
+                    record_loop(**common, control_time_s=cfg["reset_time_s"])
+                if events["rerecord_episode"]:
+                    discard_in_progress = True
+                    dataset.clear_episode_buffer()
+                    discard_in_progress = False
+                    print(f"Episode discarded; {saved_episodes}/{cfg['episodes']} saved", flush=True)
+                    events["rerecord_episode"] = False
+                    if not events["stop_recording"]:
+                        events["exit_early"] = False
+                    continue
+                if dataset.has_pending_frames():
+                    # A failed save may already have mutated the writer buffer;
+                    # never attempt it a second time in the error path.
+                    save_in_progress = True
+                    dataset.save_episode()
+                    save_in_progress = False
+                    saved_episodes += 1
+                    print(f"Saved episode {saved_episodes}/{cfg['episodes']}", flush=True)
+        except BaseException as error:
+            if not save_in_progress and not discard_in_progress:
+                try:
+                    if events["rerecord_episode"]:
+                        dataset.clear_episode_buffer()
+                    elif dataset.has_pending_frames():
+                        dataset.save_episode()
+                except Exception as cleanup_error:
+                    error.add_note(f"Pending episode cleanup also failed: {cleanup_error}")
+            raise
+
 
 def policy(cfg, command_port, observation_port):
+    from lekiwi_runtime_config import make_camera_configs, validate_policy_cameras
     from lerobot.configs import PreTrainedConfig
     from lerobot.inference import SyncInferenceConfig
     from lerobot.robots.lekiwi import LeKiwiClientConfig
@@ -113,6 +183,8 @@ def policy(cfg, command_port, observation_port):
     policy_config = PreTrainedConfig.from_pretrained(path)
     if policy_config.type != "act":
         raise ValueError("This runtime supports ACT deployment only")
+    cameras = make_camera_configs(cfg)
+    validate_policy_cameras(policy_config, cameras)
     policy_config.pretrained_path = path
     policy_config.device = cfg["policy_device"]
     robot = LeKiwiClientConfig(
@@ -120,6 +192,7 @@ def policy(cfg, command_port, observation_port):
         id=cfg["robot_id"],
         port_zmq_cmd=command_port,
         port_zmq_observations=observation_port,
+        cameras=cameras,
     )
     config = RolloutConfig(
         robot=robot,

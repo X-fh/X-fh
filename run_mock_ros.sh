@@ -1,22 +1,8 @@
 #!/usr/bin/env bash
-# LeKiwi 第 3 节 ROS mock 联调 —— 一键脚本
-# 用法（在三个独立的 Bash 终端里分别执行）：
-#   终端 A:  bash "$HOME/Projects/lekiwi-ros2-humble/run_mock_ros.sh" A
-#   终端 B:  bash "$HOME/Projects/lekiwi-ros2-humble/run_mock_ros.sh" B
-#   终端 C:  bash "$HOME/Projects/lekiwi-ros2-humble/run_mock_ros.sh" C
-
-# 先退出可能存在的 Conda 环境，回到系统 Python 3.10
-while [ -n "$CONDA_PREFIX" ]; do
-    conda deactivate 2>/dev/null || break
-done
-
-# 清理旧项目的搜索路径
-unset PYTHONPATH AMENT_PREFIX_PATH COLCON_PREFIX_PATH
-
-# 加载 ROS 2 Humble、项目 venv、已构建的桥接包
-source /opt/ros/humble/setup.bash
-source "$HOME/Projects/lekiwi-ros2-humble/.venvs/ros2/bin/activate"
-source "$HOME/Projects/lekiwi-ros2-humble/ros2_ws/install/local_setup.bash"
+# Run A (mock), B (status), C (synthetic forward command) in separate terminals.
+set -e
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ros2_ws/scripts/ros_env.sh"
+source "$PROJECT_ROOT/ros2_ws/install/local_setup.bash"
 
 # 进入同一个 ROS 通信组，且只与本机通信
 export ROS_DOMAIN_ID=92 ROS_LOCALHOST_ONLY=1
@@ -51,5 +37,6 @@ case "$ROLE" in
     echo "  A = 启动 mock（保持运行）"
     echo "  B = 查看状态和速度"
     echo "  C = 发送前进指令"
+    exit 2
     ;;
 esac

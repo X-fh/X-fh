@@ -1,5 +1,7 @@
 # LeKiwi ROS2 Humble 封装
 
+完整操作流程见 [仓库根 README](../README.md)。本项目保持 front+wrist 双摄，主控、采集、部署共用 runtime/lekiwi_runtime_config.py。脚本从自身位置推导项目根目录，本文 /home/xiao/Lekiwi 是原 Linux 安装示例；换目录时替换命令路径并核对 JSON 中的数据目录。
+
 位置：`/home/xiao/Lekiwi/ros2_ws`。原始源码保留在 `/home/xiao/Lekiwi/lerobot-lekiwi-act`，本工作空间新增 ROS2 接口、Python3.12 任务入口和启动脚本，不改 ACT 算法。
 
 ## 两个环境如何运行
@@ -94,6 +96,8 @@ ros2 service call /lekiwi/start_recording std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 ```
 
+采集按键为 N/右方向键结束当前阶段、R/左方向键丢弃重录（复位期间也可丢弃前一条）、Q/Esc 保存有效待保存数据后结束；底盘调速改为 +/-，避免与 R 冲突。R 后保留不录制的人工复位窗口，可 N 提前结束；有效非空保存条目才计入 episodes。
+
 采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前已经采集的部分 episode。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
 
 训练无需占用机器人或 ROS2：
@@ -102,7 +106,7 @@ ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 bash /home/xiao/Lekiwi/ros2_ws/scripts/train_act.sh
 ```
 
-脚本的默认数据路径应与 `runtime.json` 一致；如更换了路径，修改脚本或用命令行参数覆盖。默认 ACT 视觉骨干首次训练可能下载 ImageNet 权重。恢复示例：
+训练脚本自动从 `runtime.json` 读取 `dataset_root` 与 `dataset_repo_id`；选择另一份配置时设置 `LEKIWI_RUNTIME_CONFIG`。模型默认输出到实际项目根目录下的 `outputs/lekiwi_act`。默认 ACT 视觉骨干首次训练可能下载 ImageNet 权重。恢复示例：
 
 ```bash
 conda activate lerobot
@@ -116,6 +120,8 @@ ros2 service call /lekiwi/start_policy std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_policy std_srvs/srv/Trigger '{}'
 ```
 
+策略正常到时默认尝试机械臂/夹爪回到本次开始姿态，六位置回位消息补三项底盘零速度；正常九维运动不受影响。显式 stop_policy、切源、急停会收回控制权，不继续后台回位。模型部署前校验双摄名称和 CHW 尺寸。
+
 任务服务返回“启动”表示子进程已创建；加载模型、设备连接和后续退出情况以 `/lekiwi/status` 及 `/home/xiao/Lekiwi/logs/tasks/` 的日志为准。不会同时启动采集和 ACT；待旧任务退出后再启动新任务。
 
 ## 构建与验证
@@ -125,4 +131,4 @@ bash /home/xiao/Lekiwi/ros2_ws/scripts/build.sh
 bash /home/xiao/Lekiwi/ros2_ws/scripts/test.sh
 ```
 
-测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。图像/状态时间戳是主控观测到达桥接节点的时间，官方协议不提供硬件采集时间；目前没有相机标定和传感器时间同步。
+测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。脚本分别用 ROS Python 3.10 与 LEKIWI_TASK_PYTHON 指向的 LeRobot Python 3.12+ 执行对应测试；两套环境均需 pytest。图像/状态时间戳是主控观测到达桥接节点的时间，官方协议不提供硬件采集时间；目前没有相机标定和传感器时间同步。

@@ -114,6 +114,10 @@ class Controller:
         ):
             return False
         try:
+            # Policy teardown homes only the six arm positions; stop the base
+            # for that exact payload without weakening ordinary action checks.
+            if source == "policy" and isinstance(data, dict) and set(data) == set(POSITION_KEYS):
+                data = data | dict.fromkeys(VELOCITY_KEYS, 0.0)
             clean = {k: finite(data[k]) for k in KEYS}
             if not 0 <= clean["arm_gripper.pos"] <= 100:
                 return False
